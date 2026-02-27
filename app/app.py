@@ -1,35 +1,97 @@
-from fastapi import FastAPI,HTTPException
-from app.schemas import PostCreates,PostReturn
-app=FastAPI()
+from fastapi import FastAPI, HTTPException, File, UploadFile, Form, Depends
+from app.schemas import PostCreates, PostReturn
+from app.db import Post, create_db_tables, get_async_session
+from sqlalchemy.ext.asyncio import AsyncSession
+from contextlib import asynccontextmanager
+from sqlalchemy import select
+from app.images import imagekit
 
-text_post = {
-    1: {"title": "New Post", "content": "Cool test post"},
-    2: {"title": "Python Tip", "content": "Use list comprehensions for cleaner loops."},
-    3: {"title": "Daily Motivation", "content": "Consistency beats intensity every time."},
-    4: {"title": "Fun Fact", "content": "The first computer bug was an actual moth found in a Harvard Mark II."},
-    5: {"title": "Update", "content": "Just launched my new project! Excited to share more soon."},
-    6: {"title": "Tech Insight", "content": "Async IO in Python can massively speed up I/O-bound tasks."},
-    7: {"title": "Quote", "content": "Programs must be written for people to read."},
-    8: {"title": "Weekend Plans", "content": "Might finally clean up my GitHub repos... or just relax."},
-    9: {"title": "Question", "content": "What’s the most underrated Python library you’ve ever used?"},
-    10: {"title": "Mini Announcement", "content": "New video drops tomorrow covering cool Python features!"}
-}
+import shutil
+import os
+import tempfile
 
-#query parameter
-@app.get("/post")
-def get_all_posts(limit:int=None):
-    if limit is not None:
-        return tuple(text_post.values())[:limit]
-    return text_post
 
-@app.get("/post/{id}")
-def get_post(id:int=None):
-    if id not in text_post:
-        raise HTTPException(status_code=404,detail="Post Not found")
-    return text_post.get(id)
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    await create_db_tables()
+    print("process starts")
+    yield
+    print("process ends")
 
-@app.post("/posting")
-def create_post(post:PostCreates)->PostReturn:
-    newPost={"title":post.title,"content":post.content}
-    text_post[max(text_post.keys())]=newPost
-    return newPost
+
+app = FastAPI(lifespan=lifespan)
+
+
+@app.post("/upload")
+async def upload_the_file(
+    file: UploadFile = File(...),
+    caption: str = Form(""),
+    session: AsyncSession = Depends(get_async_session),
+):
+    temp_file_path = None
+
+    try:
+        # Save uploaded file temporarily
+        with tempfile.NamedTemporaryFile(
+            delete=False,
+            suffix=os.path.splitext(file.filename)[1],
+        ) as temp_file:
+            temp_file_path = temp_file.name
+            shutil.copyfileobj(file.file, temp_file)
+
+        # Upload to ImageKit
+        with open(temp_file_path, "rb") as f:
+            upload_result = imagekit.files.upload(
+                file=f,
+                file_name=file.filename,
+                use_unique_file_name=True,
+                tags=["backend-upload"],
+            )
+
+        # Save to DB
+        post = Post(
+            caption=caption,
+            url=upload_result.url,
+            file_type="video"
+            if file.content_type.startswith("video")
+            else "image",
+            file_name=upload_result.name,
+        )
+
+        session.add(post)
+        await session.commit()
+        await session.refresh(post)
+
+        return post
+
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+    finally:
+        if temp_file_path and os.path.exists(temp_file_path):
+            os.unlink(temp_file_path)
+        file.file.close()
+
+
+@app.get("/feed")
+async def get_feed(session: AsyncSession = Depends(get_async_session)):
+    result = await session.execute(
+        select(Post).order_by(Post.created_at.desc())
+    )
+
+    posts = [row[0] for row in result.all()]
+    posts_data = []
+
+    for post in posts:
+        posts_data.append(
+            {
+                "id": str(post.id),
+                "caption": post.caption,
+                "url": post.url,
+                "file_type": post.file_type,
+                "file_name": post.file_name,
+                "created_at": post.created_at.isoformat(),
+            }
+        )
+
+    return {"posts": posts_data}
